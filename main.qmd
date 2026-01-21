@@ -1,0 +1,453 @@
+---
+title: "Main"
+author: Owen Morgan
+date: today
+language: 
+  title-block-author-single: "Author"
+  title-block-published: "Updated"
+format: 
+  html:
+    code-fold: true
+    toc: true
+    toc-location: left
+    toc-title: 'Contents'
+    toc-expand: 3
+    theme: [default, style.scss]
+    self-contained: true
+editor: visual
+project:
+     execute-dir: project
+---
+
+```{r}
+library(here)
+library(tidyverse)
+library(emmeans)
+library(cli)
+library(lme4)
+
+source(here("util.R"))
+manual_cache_dir <- set_or_make_dir(label = "manual cache",
+ here::here("manual_cache")
+)
+use_cached_models = F
+
+## Emmeans settings (use Satterthwaire approx. instead of default t-to-z for large df)
+## See: Luke (2017). Evaluating significance in linear mixed-effects models in R
+DF_METHOD <- "satterthwaite"
+LMERTEST_LIMIT <- 500000
+```
+
+## (1) Frequency Asymmetries in vision and action
+
+Here, we are interested in the the effect of handedness on the interaction of field by level, "controlling for" language laterality (ear preference for phonemes).
+
+We also want to "control for" click hand. (right handers are more likely to click with their right hand - this could drive a spurious correlation between handedness and language laterality).
+
+```{r}
+## Prepare data
+aah_long <- read_tsv(here("data", "aah_long.tsv"))
+aah_summary <- read_tsv(here("data", "aah_summary.tsv")) |> 
+## Subset to included subjects
+    filter(exclude_any == 0) |>
+    select(-starts_with("exclude"))
+
+
+
+aah <- aah_long |>
+    filter(exclude_any == 0) |> # (Only include ppts with both valid DL and Navon data)
+    filter(block_type == "main" & target_present == "yes") |>
+    select(-starts_with("exclude")) |>
+    ## Recode "level", "target" for nicer printing.
+    mutate(level = recode(level, global = "Global", local = "Local")) |>
+    mutate(target = recode(target, square = "Square", rectangle = "Rectangle")) |>
+  mutate(
+    handedness_extremes = case_when(ehi == -100 ~ "Left",
+                                    ehi == 100 ~ "Right",
+                                    ehi > -100 &
+                                      ehi < 100 ~ "Mixed")
+  ) |> rename(shape = target,
+              clickhand = DL_i1_clickhand)
+
+## For RT analyses, prepare dataset with only correct, present trials.
+## In our RT model, we only care about correct responses to present trials.
+aah_correct <- aah |> filter(correct == T)
+
+## Relevel field and level with RVF first (unintuitive for plotting),
+## so that emmeans will show a positive number for LVF global bias.
+aah_for_rt_model <- aah_correct |>
+  mutate(level = level |> factor(levels = c("Global", "Local")),
+         field = field |> factor(levels = c("RVF", "LVF")))
+
+##Count participants, with REA, LEA, or none
+dic_data <- aah_summary |> 
+  mutate(ear_advantage = case_when(
+    (DL_lat <= 10 & DL_lat >= -10) ~ "none",
+    DL_lat < 10 ~ "LEA",
+    DL_lat > 10 ~ "REA"
+  )) |> 
+  ## Recode clickhand
+  mutate(clickhand = (DL_i1_clickhand)) |> 
+  ## Calculate RVF>LVF bias for Global, local
+  ## A positive number means RVF bias
+  rename(rt_Global_LVF = rt_global_LVF,
+         rt_Local_LVF = rt_local_LVF,
+         rt_Global_RVF = rt_global_RVF,
+         rt_Local_RVF = rt_local_RVF,
+         acc_Global_LVF = acc_global_LVF,
+         acc_Local_LVF = acc_local_LVF,
+         acc_Global_RVF = acc_global_RVF,
+         acc_Local_RVF = acc_local_RVF,
+         ) |> 
+  ##
+  #### RT
+  ##
+  mutate(rt_Global_hemifield_bias = rt_Global_LVF - rt_Global_RVF) |> 
+  mutate(rt_Local_hemifield_bias = rt_Local_LVF - rt_Local_RVF) |> 
+  ## Calculate frequency asymmetry
+  ## A positive number means relative RVF local bias
+  mutate(rt_freq_asym = rt_Local_hemifield_bias - rt_Global_hemifield_bias) |> 
+  ##
+  #### Accuracy
+  ##
+  mutate(acc_Global_hemifield_bias = acc_Global_RVF - acc_Global_LVF) |> 
+  mutate(acc_Local_hemifield_bias = acc_Local_RVF - acc_Local_LVF) |> 
+  ## Calculate frequency asymmetry
+  ## A positive number means relative RVF local bias
+  mutate(acc_freq_asym = acc_Local_hemifield_bias - acc_Global_hemifield_bias)
+
+cor_data <- dic_data
+```
+
+```{r}
+aah_cat <- aah_for_rt_model |> 
+  full_join(dic_data) |> 
+  filter(handedness %in% c("Right", "Left")) |> 
+  filter(ear_advantage %in% c("REA", "LEA"))
+```
+
+Reaction time is modeled as a linear effect of field, level, and handedness, using data from every target-present trial with a "go" response:
+<br>
+<br>
+`lmer( rt ~ field*level*handedness*D_lat*clickhand + (1 | subject) )`
+<br>
+<br>
+```{r}
+## Count groups:
+aah_cat |> group_by(handedness, subject) |> count() |> group_by(handedness) |> count() |> pretty_table()
+```
+
+
+```{r}
+MODEL_DESCRIPTION <- "Model (yes clickhand): field * level * handedness * ear_advantage * clickhand + (1|subject) + (1|shape)"
+
+if (use_cached_models == FALSE) {
+  rt_mm_cat_click <- lmer(
+    data = aah_cat,
+    formula = rt ~
+      field * level * handedness * ear_advantage * clickhand
+    + (1 | subject)
+    + (1 | shape)
+  )
+  
+  saveRDS(rt_mm_cat_click, here(manual_cache_dir, "rt_mm_cat_click.rds"))
+} else if (use_cached_models == TRUE) {
+  rt_mm_cat_click <- readRDS(here(manual_cache_dir, "rt_mm_cat_click.rds"))
+}
+```
+<br>
+```{r}
+## FxLxH
+## Estimate effect of handedness on field x level with emmeans
+## Use emmeans() to test 3-way interaction.
+rt_emm <- emmeans(rt_mm_cat_click, ~ field * level * handedness,
+                  lmer.df = DF_METHOD, lmerTest.limit = LMERTEST_LIMIT
+                  )
+rt_interaction_emm <- rt_emm |> 
+  contrast(interaction = c("consec")) |>
+  summary(infer = T)
+
+rt_interaction_emm |>
+  as_tibble() |>
+  format_p.value() |> 
+  pretty_table() |>
+  tab_header(title = "Field by level by handedness interaction (RT)",
+             subtitle = "Compare effect estimate to zero with emmeans()") |>
+  tab_footnote(footnote = "A positive number means RVF local bias is stronger in right handers (as predicted by AAH)",
+               locations = cells_column_labels(columns = estimate)) |>
+  tab_footnote(footnote = MODEL_DESCRIPTION,
+               locations = cells_title()) |> 
+  tab_footnote(footnote = "Two-sided",
+               locations = cells_column_labels(columns = p.value)) |>
+  tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  tab_footnote(footnote = "Z-approximation",
+               locations = cells_column_labels(columns = df))
+```
+<br>
+```{r}
+## FxL | H
+## Estimate the effect of field by level for each handedness group
+rt_emm <- emmeans(rt_mm_cat_click, ~field*level | handedness,
+                  lmer.df = DF_METHOD, lmerTest.limit = LMERTEST_LIMIT
+                  ) |>
+  contrast(interaction = "consec") |>
+  summary(infer = T, adj = "none")
+
+rt_emm |>
+  as_tibble() |> 
+  format_p.value() |> 
+  pretty_table() |>
+  tab_header(title = "LVF global bias by handedness bin (RT)") |>
+  tab_footnote(footnote = "A positive number means global bias (faster RT for global)",
+               locations = cells_column_labels(columns = estimate)) |>
+  tab_footnote(footnote = MODEL_DESCRIPTION,
+               locations = cells_title()) |> 
+  tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  tab_footnote(footnote = "Z-approximation",
+               locations = cells_column_labels(columns = df))
+```
+<br>
+```{r}
+## FxH | L
+## Does handedness predict hemifield bias, at the local level?
+## Do left handers show significantly difference local hemifield bias than right handers?
+## Estimate the effect of field by level for each handedness group
+rt_emm <- emmeans(rt_mm_cat_click, ~field*handedness | level,
+                  lmer.df = DF_METHOD, lmerTest.limit = LMERTEST_LIMIT
+                  ) |>
+  contrast(interaction = c("consec"), by = c("level")) |>
+  summary(infer = T, adj = "none")
+
+rt_emm |>
+  as_tibble() |> 
+  format_p.value() |> 
+  arrange(level) |> 
+  pretty_table() |>
+  tab_header(title = "Effect of handedness on hemifield bias, by level (RT)") |>
+  tab_footnote(footnote = "A positive number means more RVF bias for right handers",
+               locations = cells_column_labels(columns = estimate)) |>
+  tab_footnote(footnote = MODEL_DESCRIPTION,
+               locations = cells_title()) |> 
+  tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  tab_footnote(footnote = "Z-approximation",
+               locations = cells_column_labels(columns = df))
+```
+<br>
+```{r}
+## F | L | H
+## Estimate the effect of field by level for each handedness group
+rt_emm <- emmeans(rt_mm_cat_click, ~field | handedness + level,
+                  lmer.df = DF_METHOD, lmerTest.limit = LMERTEST_LIMIT
+                  ) |>
+  contrast("revpairwise", by = c("handedness","level")) |>
+  summary(infer = T, adj = "none")
+
+rt_emm |>
+  as_tibble() |> 
+  format_p.value() |> 
+  arrange(handedness, level) |> 
+  pretty_table() |>
+  tab_header(title = "Hemifield bias by level by handedness bin (RT)") |>
+  tab_footnote(footnote = "A positive number means global bias (faster RT for global)",
+               locations = cells_column_labels(columns = estimate)) |>
+  tab_footnote(footnote = MODEL_DESCRIPTION,
+               locations = cells_title()) |> 
+  tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  tab_footnote(footnote = "Z-approximation",
+               locations = cells_column_labels(columns = df))
+```
+<br>
+
+This is the "controlling for" analysis we reported in the paper:
+https://opmorgan.com/papers/morgan-frequency-2025/morgan-frequency-2025.pdf
+
+(How) can I use the "double robust" method to make the inference that handedness, over and above language laterality, drives frequency specialization?
+
+
+
+
+
+
+
+## (2) Laterality of motivation and valence
+
+People imagine they would eat insects and sweets, but not meats or mold. This design is intended to cross "motivation" and "valence."
+
+Sword and shield hypothesis: handedness drives laterality of motivation
+"Textbook hypothesis": motivation is left-lateralized, regardless of handedness
+"Textbook hypothesis" 2: valence is left-lateralized, not motivation
+
+Goals:
+
+Test whether right-handers show a greater right-hand advantage for approach over avoidance trials, compared to left-handers.
+
+Test whether this laterality effect is specific to "motivation," or whether it can be detected for valence, too.
+
+https://aspredicted.org/jc3zd8.pdf
+
+Primary model:
+`rt ~ handedness * response_hand * mot + handedness + random effects`
+
+Secondary model:
+`rt ~ handedness * response_hand * mot + handedness * response_hand * valence + random effects`
+
+```{r}
+beh <- read_delim(here("data", "beh_long_final.csv")) |> 
+  filter(handedness %in% c("Left", "Right")) |> 
+# Filter to only include correct trials
+  filter(correct == TRUE) |> 
+# Remove sub-SD (no handedness data)
+## Remove sub-SD for no handedness data and remove sub-053 because they pressed the expected buttons in run 1, block 1 and runs 2-4. However, in blocks 2-8 of run 1, they systematically used the button box backwards with button "1" on the opposite side. As such, we can't reliably discern response hand congruency for this run.
+  filter(!(subject %in% c("sub-SD", "sub-053")))
+```
+
+```{r}
+## Count participants
+beh |> group_by(handedness, subject) |> count() |> 
+  group_by(handedness) |> count() |> pretty_table()
+```
+
+### 3-way: handedness, response hand, & motivation
+
+`rt ~ handedness * response_hand * mot`
+```{r}
+# CATEGORICAL ANALYSIS
+model_cat_comp <- lmer(rt ~ handedness * response_hand * mot + (1 | subject), data = beh) 
+## Do right-handers show faster RTs with their right hand compared to their left hand for approach vs avoidance trials?
+```
+
+```{r}
+# Estimate the three-way interaction: (rt ~ handedness * mot * response_hand + random effects)
+
+# Estimate interaction of response hand by motivation by handedness
+emm_3way_comp <- emmeans(model_cat_comp, ~ handedness * response_hand * mot, 
+                    lmer.df = DF_METHOD)
+
+# Estimate interaction effect
+emm_interaction_3way_comp <- emm_3way_comp |>
+    contrast(interaction = c("consec")) |>
+    summary(infer = T)
+
+emm_interaction_3way_comp |>
+  as_tibble() |> 
+  format_p.value() |> 
+  pretty_table() |>
+  tab_header(title = str_glue("Three-way interaction between handedness, motivation, & response hand")) |> 
+  gt::tab_footnote(footnote = "SSH predicts a positive number, meaning that righties have a stronger right hand approach congruity effect than lefties. Here, our result is in the predicted direction but is not statistically significant.",
+                locations = cells_column_labels(columns = estimate)) |>
+  gt::tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  gt::tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  gt::tab_footnote(footnote = "Satterthwaite",
+               locations = cells_column_labels(columns = df))
+```
+
+### 3-way: handedness, response hand, & valence
+
+`rt ~ handedness * response_hand * val`
+```{r}
+# CATEGORICAL ANALYSIS
+model_cat_comp <- lmer(rt ~ handedness * response_hand * val + (1 | subject), data = beh) 
+## Do right-handers show faster RTs with their right hand compared to their left hand for approach vs avoidance trials?
+```
+
+```{r}
+emm_3way_comp <- emmeans(model_cat_comp, ~ handedness * response_hand * val, 
+                    lmer.df = DF_METHOD)
+
+# Estimate interaction effect
+emm_interaction_3way_comp <- emm_3way_comp |>
+    contrast(interaction = c("consec")) |>
+    summary(infer = T)
+
+emm_interaction_3way_comp |>
+  as_tibble() |> 
+  format_p.value() |> 
+  pretty_table() |>
+  tab_header(title = str_glue("Three-way interaction between handedness, valence, & response hand")) |> 
+  gt::tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  gt::tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  gt::tab_footnote(footnote = "Satterthwaite",
+               locations = cells_column_labels(columns = df))
+```
+
+
+### 3-way: handedness, response hand, & motivation ("controlling for" valence)
+
+`rt ~ handedness * response_hand * mot + handedness * response_hand * valence` 
+```{r}
+# CATEGORICAL ANALYSIS
+model_cat_comp <- lmer(rt ~ handedness * response_hand * mot + handedness * response_hand * val + (1 | subject), data = beh) 
+## Do right-handers show faster RTs with their right hand compared to their left hand for approach vs avoidance trials?
+```
+
+```{r}
+# Estimate the three-way interaction: (rt ~ handedness * mot * response_hand + random effects)
+
+# Estimate interaction of response hand by motivation by handedness
+emm_3way_comp <- emmeans(model_cat_comp, ~ handedness * response_hand * mot, 
+                    lmer.df = DF_METHOD)
+
+# Estimate interaction effect
+emm_interaction_3way_comp <- emm_3way_comp |>
+    contrast(interaction = c("consec")) |>
+    summary(infer = T)
+
+emm_interaction_3way_comp |>
+  as_tibble() |> 
+  format_p.value() |> 
+  pretty_table() |>
+  tab_header(title = str_glue("Three-way interaction between handedness, motivation, & response hand")) |> 
+  gt::tab_footnote(footnote = "SSH predicts a positive number, meaning that righties have a stronger right hand approach congruity effect than lefties. Here, our result is in the predicted direction but is not statistically significant.",
+                locations = cells_column_labels(columns = estimate)) |>
+  gt::tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  gt::tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  gt::tab_footnote(footnote = "Satterthwaite",
+               locations = cells_column_labels(columns = df))
+```
+
+### 3-way: handedness, response hand, & valence ("controlling for" valence)
+
+`rt ~ handedness * response_hand * mot + handedness * response_hand * valence` 
+```{r}
+# CATEGORICAL ANALYSIS
+model_cat_comp <- lmer(rt ~ handedness * response_hand * mot + handedness * response_hand * val + (1 | subject), data = beh) 
+## Do right-handers show faster RTs with their right hand compared to their left hand for approach vs avoidance trials?
+```
+
+```{r}
+emm_3way_comp <- emmeans(model_cat_comp, ~ handedness * response_hand * val, 
+                    lmer.df = DF_METHOD)
+
+# Estimate interaction effect
+emm_interaction_3way_comp <- emm_3way_comp |>
+    contrast(interaction = c("consec")) |>
+    summary(infer = T)
+
+emm_interaction_3way_comp |>
+  as_tibble() |> 
+  format_p.value() |> 
+  pretty_table() |>
+  tab_header(title = str_glue("Three-way interaction between handedness, valence, & response hand")) |> 
+  gt::tab_footnote(footnote = "Confidence level: 95%",
+               locations = cells_column_labels(columns = ends_with("CL"))) |>
+  gt::tab_footnote(footnote = "Two-sided, uncorrected",
+               locations = cells_column_labels(columns = p.value)) |>
+  gt::tab_footnote(footnote = "Satterthwaite",
+               locations = cells_column_labels(columns = df))
+```
